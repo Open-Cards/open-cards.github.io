@@ -1,0 +1,76 @@
+name: Publicar
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Fora da hora cheia, quando o GitHub atrasa ou descarta agendamentos.
+    - cron: '17 * * * *'
+
+permissions:
+  contents: read
+
+env:
+  SOURCE: xandfcosta/open-cards
+
+# Uma publicação por vez; a que já começou vai até o fim.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.compare.outputs.commit }}
+      publish: ${{ steps.compare.outputs.publish }}
+    steps:
+      - id: compare
+        run: |
+          commit=$(git ls-remote "https://github.com/$SOURCE.git" refs/heads/main | cut -f1)
+          test -n "$commit"
+          online=$(curl -fsS https://open-cards.github.io/commit.txt || true)
+          publish=true
+          # No agendamento, só publica se houver algo novo.
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$commit" = "$online" ]; then publish=false; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: look
+    if: needs.look.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.look.outputs.commit }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.23.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify
+      - run: echo "$COMMIT" > dist/commit.txt
+        env:
+          COMMIT: ${{ needs.look.outputs.commit }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
