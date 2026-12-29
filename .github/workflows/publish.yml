@@ -1,12 +1,11 @@
 name: Publicar
 
+# O repositório do jogo grava em `published` o commit verificado. À mão, vai ao ar o último da main.
 on:
   push:
     branches: [main]
+    paths: [published]
   workflow_dispatch:
-  schedule:
-    # Fora da hora cheia, quando o GitHub atrasa ou descarta agendamentos.
-    - cron: '17 * * * *'
 
 permissions:
   contents: read
@@ -20,51 +19,62 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  look:
-    runs-on: ubuntu-latest
-    outputs:
-      commit: ${{ steps.compare.outputs.commit }}
-      publish: ${{ steps.compare.outputs.publish }}
-    steps:
-      - id: compare
-        run: |
-          commit=$(git ls-remote "https://github.com/$SOURCE.git" refs/heads/main | cut -f1)
-          test -n "$commit"
-          online=$(curl -fsS https://open-cards.github.io/commit.txt || true)
-          publish=true
-          # No agendamento, só publica se houver algo novo.
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$commit" = "$online" ]; then publish=false; fi
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: look
-    if: needs.look.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      # Ações presas ao commit: uma tag pode mudar de conteúdo depois.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: site
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.SOURCE }}
-          ref: ${{ needs.look.outputs.commit }}
+          ref: main
+          path: app
+          # Inteiro, para saber se o commit pedido é da main.
+          fetch-depth: 0
           persist-credentials: false
-      - uses: pnpm/action-setup@v6
+      - name: Ir ao commit pedido
+        if: github.event_name == 'push'
+        working-directory: app
+        run: |
+          commit=$(cat ../site/published)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$commit" HEAD
+          git checkout --quiet --detach "$commit"
+      - name: Conferir se a verificação passou neste commit
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          result=$(gh api "repos/$SOURCE/commits/$commit/check-runs?check_name=verify" --jq '.check_runs[0].conclusion')
+          echo "verify em $commit: $result"
+          test "$result" = success
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 12.23.0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
       - run: pnpm install --frozen-lockfile
-      - run: pnpm verify
-      - run: echo "$COMMIT" > dist/commit.txt
-        env:
-          COMMIT: ${{ needs.look.outputs.commit }}
-      - uses: actions/upload-pages-artifact@v5
+        working-directory: app
+      - run: pnpm build
+        working-directory: app
+      # Para conferir de fora o que está no ar.
+      - run: git rev-parse HEAD > dist/commit.txt
+        working-directory: app
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
-          path: dist
+          path: app/dist
 
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
@@ -73,4 +83,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
